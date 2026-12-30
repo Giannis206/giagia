@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import random
 import sys
 import threading
 from pathlib import Path
@@ -51,8 +50,12 @@ def generate():
     if size not in ALLOWED_SIZES:
         return jsonify(ok=False, error=f"Μη υποστηριζόμενο μέγεθος: {size}"), 400
 
-    mode = payload.get("mode", "new")
-    seed = None if mode == "regenerate" else random.randrange(1_000_000_000)
+    seed = payload.get("seed")
+    if seed is not None:
+        try:
+            seed = int(seed)
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="Μη έγκυρο seed"), 400
 
     try:
         result = do_generate(
@@ -105,6 +108,13 @@ def shutdown():
 def main() -> None:
     _configure_stdio()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    from crossword.db_ready import ensure_word_database
+
+    try:
+        ensure_word_database(ROOT / "data")
+    except Exception as exc:
+        print(f"Σφάλμα βάσης λέξεων: {exc}")
+        raise
     print("Σταυρόλεξο UI: http://127.0.0.1:5000/")
     app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
 

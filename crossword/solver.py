@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from crossword.candidate_index import MAX_SLOT_ATTEMPTS, CandidateIndex
-from crossword.dictionary import dictionary_stats, load_dictionary
+from crossword.dictionary import dictionary_stats
 from crossword.grid import BLACK, Grid, WHITE, generate_symmetric_pattern
 from crossword.domain_propagation import check_arc_consistency
 from crossword.pattern_stats import get_pattern_stats_tracker
@@ -52,6 +52,9 @@ from crossword.word_store import WordStore, get_word_store
 
 logger = logging.getLogger(__name__)
 
+# Words from the last few puzzles; set for the duration of generate_crossword.
+_GENERATION_RECENT_WORDS: set[str] = set()
+
 USER_FAILURE_MESSAGE = (
     "Δεν βρέθηκε έγκυρο σταυρόλεξο με πραγματικές λέξεις για αυτό το μέγεθος. "
     "Δοκίμασε ξανά."
@@ -84,14 +87,14 @@ class GenerationBudget:
 
 def _budget_for_size(size: int) -> GenerationBudget:
     if size <= 7:
-        return GenerationBudget(35.0, 20, 6, 18_000, 12.0)
+        return GenerationBudget(40.0, 20, 6, 18_000, 6.0)
     if size <= 8:
         return GenerationBudget(50.0, 15, 5, 15_000, 18.0)
     if size <= 10:
         return GenerationBudget(90.0, 18, 4, 12_000, 14.0)
     if size <= 12:
-        return GenerationBudget(64.0, 16, 4, 12_000, 8.0)
-    return GenerationBudget(90.0, 6, 2, 8_000, 40.0)
+        return GenerationBudget(55.0, 24, 8, 20_000, 12.0)
+    return GenerationBudget(55.0, 8, 3, 10_000, 12.0)
 
 
 def _pattern_is_acceptable(slot_lengths: list[int]) -> bool:
@@ -273,6 +276,7 @@ class CrosswordSolver:
         rng: random.Random | None = None,
         deadline: float | None = None,
         grid_size: int | None = None,
+        recent_words: set[str] | None = None,
     ):
         self.grid = grid
         self.slots = slots
@@ -285,6 +289,10 @@ class CrosswordSolver:
         self._early_abandon = self.grid_size == 12
         self._use_lcv = self.grid_size >= 10
         self.index = CandidateIndex(dictionary, self.word_scores, self.rng)
+        self.recent_words: set[str] = set(
+            recent_words if recent_words is not None else _GENERATION_RECENT_WORDS
+        )
+        self.index.recent_words = self.recent_words
         self.cell_slots = slots_by_cell(slots)
         self.slot_map = {slot.slot_id: slot for slot in slots}
         self._neighbor_ids: dict[int, set[int]] = defaultdict(set)
@@ -388,6 +396,7 @@ class CrosswordSolver:
                 rng=random.Random(self.rng.randint(0, 2**31 - 1)),
                 deadline=effective_deadline,
                 grid_size=self.grid_size,
+                recent_words=self.recent_words,
             )
             state = trial.solve(max_nodes=max_nodes, trace=trial_trace)
             if state is not None:
@@ -503,7 +512,12 @@ class CrosswordSolver:
         if self._use_lcv and future_space and len(future_space) > 1:
             ranked = sorted(
                 candidate_set,
-                key=lambda w: (-future_space.get(w, 0), -self.word_scores.get(w, 0)),
+                key=lambda w: (
+                    -future_space.get(w, 0),
+                    1 if w in self.recent_words else 0,
+                    -self.word_scores.get(w, 0),
+                    self.rng.random(),
+                ),
             )
             limit = min(MAX_SLOT_ATTEMPTS, len(ranked))
             return ranked[:limit]
@@ -700,6 +714,9 @@ def _attempt_fill(
             dictionary=dictionary,
             strict_starting_letters=strict_starting_letters,
         )
+        from crossword.validate import validate_filled_grid
+
+        validate_filled_grid(solver.grid, dictionary, slots)
     except ValueError as exc:
         diag.validation_failures += 1
         words = sorted({solver.slot_map[sid].read(solver.grid) for sid in (state.assignments if state else {})})
@@ -802,7 +819,15 @@ def _try_pattern_fill(
     presearch: PresearchAnalysis | None = None
     skip_presearch = (
         (size == 10 and pattern_entry is not None and entry_is_core_10(pattern_entry))
-        or (size == 12 and pattern_entry is not None and entry_is_core_12(pattern_entry))
+        or (
+            size == 12
+            and pattern_entry is not None
+            and (
+                entry_is_core_12(pattern_entry)
+                or entry_is_hand_primary(pattern_entry)
+                or pattern_entry.id.startswith("p12_fb_")
+            )
+        )
     )
     if enable_presearch and size >= 10 and not skip_presearch:
         presearch = analyze_presearch(
@@ -1124,15 +1149,87 @@ def generate_crossword(
     strict_starting_letters: bool = False,
     attempt_diags: list[PatternAttemptDiagnostic] | None = None,
 ) -> GenerationResult:
+    """Generate a puzzle; unseeded calls differ from the previous puzzle."""
+    from crossword.recent_puzzles import load_last_puzzle
+
+    last = load_last_puzzle(data_dir) if seed is None else None
+    last_error: CrosswordGenerationError | None = None
+    attempts = 1 if seed is not None else 4
+    result: GenerationResult | None = None
+    for attempt in range(attempts):
+        try:
+            result = _generate_crossword_once(
+                data_dir=data_dir,
+                size=size,
+                seed=seed,
+                max_pattern_attempts=max_pattern_attempts,
+                diagnostic=diagnostic,
+                word_store=word_store,
+                strict_starting_letters=strict_starting_letters,
+                attempt_diags=attempt_diags,
+            )
+        except CrosswordGenerationError as exc:
+            last_error = exc
+            if seed is not None:
+                raise
+            continue
+        if last is None or _puzzle_differs_from_last(result, last):
+            _remember_generation(data_dir, result)
+            return result
+    if result is not None:
+        _remember_generation(data_dir, result)
+        return result
+    assert last_error is not None
+    raise last_error
+
+
+def _remember_generation(data_dir: Path, result: GenerationResult) -> None:
+    from crossword.recent_puzzles import remember_puzzle_words
+
+    remember_puzzle_words(
+        data_dir,
+        result.words,
+        pattern_id=result.pattern_id,
+        blacks=[
+            [1 if result.grid.is_black(r, c) else 0 for c in range(result.grid.size)]
+            for r in range(result.grid.size)
+        ],
+    )
+
+
+def _puzzle_differs_from_last(result: GenerationResult, last: dict) -> bool:
+    last_words = set(last.get("words") or [])
+    last_blacks = last.get("blacks") or []
+    blacks = [
+        [1 if result.grid.is_black(r, c) else 0 for c in range(result.grid.size)]
+        for r in range(result.grid.size)
+    ]
+    words_differ = set(result.words) != last_words
+    pattern_differ = blacks != last_blacks
+    if result.grid.size <= 8:
+        return words_differ and pattern_differ
+    return words_differ
+
+
+def _generate_crossword_once(
+    *,
+    data_dir: Path,
+    size: int = 7,
+    seed: int | None = None,
+    max_pattern_attempts: int | None = None,
+    diagnostic: bool = False,
+    word_store: WordStore | None = None,
+    strict_starting_letters: bool = False,
+    attempt_diags: list[PatternAttemptDiagnostic] | None = None,
+) -> GenerationResult:
     t0 = time.monotonic()
+    from crossword.db_ready import ensure_word_database
+
+    ensure_word_database(data_dir)
     store: WordStore | None = word_store
-    if store is None and (data_dir / "greek_words.db").exists():
+    if store is None:
         store = get_word_store(data_dir)
-        dictionary, word_scores = store.as_solver_dicts()
-    else:
-        dictionary, word_scores = load_dictionary(
-            data_dir, strict=True, use_db=store is not None
-        )
+    dictionary, word_scores = store.as_solver_dicts()
 
     if not dictionary:
         raise CrosswordGenerationError(
@@ -1155,7 +1252,12 @@ def generate_crossword(
     if diagnostic:
         logger.info("Dictionary stats: %s", diag.dictionary_counts)
 
-    base_seed = seed if seed is not None else random.randrange(1_000_000_000)
+    from crossword.recent_puzzles import load_recent_words
+
+    global _GENERATION_RECENT_WORDS
+    _GENERATION_RECENT_WORDS = load_recent_words(data_dir)
+
+    base_seed = seed if seed is not None else random.SystemRandom().randrange(1_000_000_000)
     rng = random.Random(base_seed)
     last_error: Exception | None = None
 
@@ -1166,35 +1268,28 @@ def generate_crossword(
     ]
     rng.shuffle(bank_patterns)
 
-    for entry in bank_patterns[:3]:
-        if time.monotonic() > deadline:
-            break
-        grid = _grid_from_pattern_rows(size, entry["pattern"])
-        pattern_id = entry.get("id", f"bank_{size}")
-        result = _try_pattern_fill(
-            size=size,
-            pattern_id=str(pattern_id),
-            grid=grid,
-            dictionary=dictionary,
-            word_scores=word_scores,
-            rng=rng,
-            diag=diag,
-            budget=budget,
-            deadline=deadline,
-            t0=t0,
-            store=store,
-            diagnostic=diagnostic,
-            strict_policy=(size in (7, 12)),
-            attempt_diag_out=_new_attempt_diag(attempt_diags, pattern_id=str(pattern_id), grid_size=size),
-        )
-        if result is not None:
-            return _return_with_helper(result)
-
     late_12_entries: list[PatternEntry] = []
 
     if size in CATALOG_SIZES:
         pattern_tracker = get_pattern_stats_tracker()
         pattern_order = select_pattern_order(size, rng, tracker=pattern_tracker)
+        if size == 12:
+            # Randomize among proven hand layouts first, then the rest.
+            from crossword.patterns import _P12_FALLBACK_IDS, _P12_HAND_PRIMARY_IDS
+
+            hand_ids = _P12_HAND_PRIMARY_IDS | _P12_FALLBACK_IDS
+            core = [e for e in pattern_order if e.id in hand_ids]
+            rest = [e for e in pattern_order if e.id not in hand_ids]
+            rng.shuffle(core)
+            rng.shuffle(rest)
+            pattern_order = core + rest
+        else:
+            if size == 7:
+                fillable_7 = {"p7_a_seed12", "p7_d_seed1", "p7_fb_seed4"}
+                preferred = [e for e in pattern_order if e.id in fillable_7]
+                if preferred:
+                    pattern_order = preferred
+            rng.shuffle(pattern_order)
         catalog_deadline = t0 + budget.total_seconds * CATALOG_TIME_FRACTION.get(size, 0.85)
         max_catalog = MAX_CATALOG_PATTERNS.get(size, len(pattern_order))
         if size == 12:
@@ -1241,13 +1336,12 @@ def generate_crossword(
                 if size == 7 and pattern_fail_streak >= 2:
                     dyn_cap = min(dyn_cap, 6.0)
                 elif size == 12:
-                    is_hand = entry_is_hand_primary(entry)
-                    if pattern_fail_streak >= 2 and not is_hand:
-                        dyn_cap = min(dyn_cap, 5.0)
-                    if pattern_fail_streak >= 4 and not is_hand:
+                    if entry.id == "p12_i_seed89":
+                        dyn_cap = max(dyn_cap, 12.0)
+                    elif entry.id.startswith("p12_"):
                         dyn_cap = min(dyn_cap, 3.5)
-                    if phase_idx > 0:
-                        dyn_cap = min(dyn_cap, 5.0)
+                    else:
+                        dyn_cap = min(dyn_cap, 2.5)
                 elif size == 10:
                     if pattern_fail_streak >= 1:
                         dyn_cap = min(dyn_cap, 10.0)
@@ -1279,6 +1373,32 @@ def generate_crossword(
                 if result is not None:
                     return _return_with_helper(result)
                 pattern_fail_streak += 1
+        if size == 12 and diag.solve_attempts == 0:
+            for entry in pattern_order:
+                if time.monotonic() > deadline:
+                    break
+                grid = pattern_to_grid(entry.grid)
+                result = _try_pattern_fill(
+                    size=size,
+                    pattern_id=entry.id,
+                    grid=grid,
+                    dictionary=dictionary,
+                    word_scores=word_scores,
+                    rng=rng,
+                    diag=diag,
+                    budget=budget,
+                    deadline=deadline,
+                    t0=t0,
+                    store=store,
+                    diagnostic=diagnostic,
+                    strict_policy=True,
+                    pattern_entry=entry,
+                    pattern_time_cap=budget.pattern_time_cap,
+                    strict_starting_letters=strict_starting_letters,
+                    enable_presearch=False,
+                )
+                if result is not None:
+                    return _return_with_helper(result)
     elif (catalog := get_pattern_catalog(size)):
         scored_catalog: list[tuple[float, str, list[list[int]]]] = []
         for pattern_id, pattern in catalog:
@@ -1340,6 +1460,30 @@ def generate_crossword(
             )
             if result is not None:
                 return _return_with_helper(result)
+
+    for entry in bank_patterns[:3]:
+        if time.monotonic() > deadline:
+            break
+        grid = _grid_from_pattern_rows(size, entry["pattern"])
+        pattern_id = entry.get("id", f"bank_{size}")
+        result = _try_pattern_fill(
+            size=size,
+            pattern_id=str(pattern_id),
+            grid=grid,
+            dictionary=dictionary,
+            word_scores=word_scores,
+            rng=rng,
+            diag=diag,
+            budget=budget,
+            deadline=deadline,
+            t0=t0,
+            store=store,
+            diagnostic=diagnostic,
+            strict_policy=(size in (7, 12)),
+            attempt_diag_out=_new_attempt_diag(attempt_diags, pattern_id=str(pattern_id), grid_size=size),
+        )
+        if result is not None:
+            return _return_with_helper(result)
 
     pattern_candidates: list[tuple[float, int, Grid, list[Slot]]] = []
     for _ in range(max_pattern_attempts * 2):
