@@ -37,11 +37,11 @@ _NUMBER_RATIO_BY_SIZE = {
 }
 # Compact length hints in word-start cells (smaller than main letters)
 _LENGTH_LABEL_RATIO_BY_SIZE = {
-    7: 0.20,
-    8: 0.19,
-    10: 0.18,
-    12: 0.17,
-    15: 0.16,
+    7: 0.28,
+    8: 0.27,
+    10: 0.26,
+    12: 0.25,
+    15: 0.24,
 }
 
 # High-contrast text on soft helper backgrounds (print-safe)

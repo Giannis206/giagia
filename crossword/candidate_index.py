@@ -43,13 +43,18 @@ def weighted_sample_candidates(
     start_letter_counts: Counter | None = None,
     assigned_word_count: int = 0,
     future_space: dict[str, int] | None = None,
+    recent_words: set[str] | None = None,
 ) -> list[str]:
-    """Weighted random sampling without replacement from a candidate set."""
+    """Weighted random sampling without replacement from the whole candidate set."""
     if not candidates:
         return []
 
+    recent = recent_words or set()
+
     def _weight(word: str) -> float:
         base = float(max(1, scores.get(word, 1)))
+        if word in recent:
+            base *= 0.35
         if start_letter_counts is not None and assigned_word_count > 0 and word:
             letter = word[0]
             ratio = start_letter_counts.get(letter, 0) / assigned_word_count
@@ -74,14 +79,12 @@ def weighted_sample_candidates(
         return base
 
     pool = list(candidates)
-    ranked = sorted(pool, key=lambda w: -_weight(w))
-    top = ranked[: min(len(ranked), limit * 2)]
-    if len(top) <= limit:
-        rng.shuffle(top)
-        return top
+    if len(pool) <= limit:
+        rng.shuffle(pool)
+        return pool
 
     chosen: list[str] = []
-    remaining = top[:]
+    remaining = pool[:]
     for _ in range(limit):
         weights = [_weight(word) for word in remaining]
         total = sum(weights)
@@ -108,6 +111,7 @@ class CandidateIndex:
         self.dictionary = dictionary
         self.scores = scores
         self.rng = rng
+        self.recent_words: set[str] = set()
         self.position_index = build_position_index(dictionary)
         self.shuffled_buckets = build_shuffled_buckets(dictionary, rng)
 
@@ -173,4 +177,5 @@ class CandidateIndex:
             start_letter_counts=start_letter_counts,
             assigned_word_count=assigned_word_count,
             future_space=future_space,
+            recent_words=self.recent_words,
         )

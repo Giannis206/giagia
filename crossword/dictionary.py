@@ -67,16 +67,35 @@ class DictionaryReport:
         return {length: len(words) for length, words in sorted(self.accepted.items())}
 
 
+# Latin lookalikes must not be stripped into fake Greek fragments
+# (e.g. "oύτε" with a Latin o must not become "ΥΤΕ").
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_ALLOWED_SEPARATORS = set(" \t-'’`´")
+
+
 def normalize_word(raw: str) -> str:
-    """Uppercase Greek word without accents or surrounding whitespace."""
+    """Uppercase Greek word without accents.
+
+    Returns empty string when the entry contains Latin or other non-Greek
+    letters. Non-Greek characters are rejected, never silently dropped.
+    """
     text = raw.strip()
     if not text or text.startswith("#"):
+        return ""
+    if _LATIN_RE.search(text):
         return ""
     text = unicodedata.normalize("NFD", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     text = text.upper().translate(_ACCENTED_TO_PLAIN)
-    text = "".join(ch for ch in text if ch in GREEK_LETTERS)
-    return text
+    letters: list[str] = []
+    for ch in text:
+        if ch in GREEK_LETTERS:
+            letters.append(ch)
+        elif ch in _ALLOWED_SEPARATORS:
+            continue
+        else:
+            return ""
+    return "".join(letters)
 
 
 def rejection_reason(word: str, expected_length: int | None = None) -> str | None:
@@ -86,12 +105,14 @@ def rejection_reason(word: str, expected_length: int | None = None) -> str | Non
         return f"wrong length ({len(word)} != {expected_length})"
     if not GREEK_RE.match(word):
         return "non-greek characters"
+    from crossword.blocklist import is_blocked_word
+
+    if is_blocked_word(word):
+        return "blocked word"
     if len(set(word)) == 1:
         return "single repeated letter"
     if re.search(r"(.)\1{2,}", word):
         return "excessive repeated letters"
-    if len(word) >= 4 and len(set(word)) <= 2:
-        return "too few unique letters"
     if len(word) <= 4 and word.count("Α") >= len(word) - 1:
         return "looks like garbage initials"
     vowel_count = sum(1 for ch in word if ch in VOWELS)
@@ -101,11 +122,6 @@ def rejection_reason(word: str, expected_length: int | None = None) -> str | Non
         return "too few vowels"
     if re.search(r"(ΣΗ){2,}", word) or re.search(r"(ΗΣ){3,}", word):
         return "artificial suffix chain"
-    from collections import Counter
-
-    most_common = Counter(word).most_common(1)[0][1]
-    if len(word) >= 6 and most_common / len(word) > 0.38:
-        return "letter frequency imbalance"
     return None
 
 

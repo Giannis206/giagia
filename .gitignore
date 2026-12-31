@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 data/greek_words.db
+data/pattern_stats.db
+data/recent_puzzles.json
 
 # Generated runtime / test output (keep directory via .gitkeep)
 output/*

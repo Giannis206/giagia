@@ -214,5 +214,5 @@ def get_pattern_runtime_store(db_path: Path | None = None) -> PatternRuntimeStor
         return PatternRuntimeStore(db_path)
     if _STORE is None:
         root = Path(__file__).resolve().parent.parent
-        _STORE = PatternRuntimeStore(root / "data" / "greek_words.db")
+        _STORE = PatternRuntimeStore(root / "data" / "pattern_stats.db")
     return _STORE

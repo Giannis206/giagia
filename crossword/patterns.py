@@ -28,7 +28,7 @@ CATALOG_TIME_FRACTION: dict[int, float] = {
     7: 1.0,
     8: 0.9,
     10: 0.42,
-    12: 0.40,
+    12: 0.85,
 }
 
 # Legacy 12x12 fallback ids used when include_legacy=False
@@ -79,7 +79,7 @@ P12_HAND_CATALOG_LIMIT = P12_PRIMARY_COUNT + len(_P12_FALLBACK_IDS)
 
 MAX_CATALOG_PATTERNS: dict[int, int] = {
     10: P10_CORE_COUNT + 4,
-    12: P12_PRIMARY_COUNT + 2,
+    12: P12_PRIMARY_COUNT + 8,
 }
 
 
@@ -908,6 +908,7 @@ def select_pattern_order(
         for entry in core:
             if entry.id not in _P12_HAND_PRIMARY_ORDER:
                 core_ordered.append(entry)
+        rng.shuffle(core_ordered)
         return (
             core_ordered
             + weighted_pattern_order(probation, rng, tracker)

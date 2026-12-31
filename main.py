@@ -20,7 +20,7 @@ OUTPUT_DIR = ROOT / "output"
 HTML_PATH = OUTPUT_DIR / "crossword.html"
 META_PATH = OUTPUT_DIR / "crossword_meta.json"
 
-ALLOWED_SIZES = (7, 8, 10, 12, 15)
+ALLOWED_SIZES = (7, 8, 10, 12)
 
 
 def _configure_stdio() -> None:
@@ -92,6 +92,11 @@ def do_generate(
         result = finalize_puzzle_hints(result, difficulty="easy")
     else:
         validate_puzzle_hints(result)
+    from crossword.validate import validate_filled_grid
+    from crossword.word_store import get_word_store
+
+    store = get_word_store(DATA_DIR)
+    validate_filled_grid(result.grid, store.dictionary, result.slots)
     render_printable_html(
         result.grid,
         result.clue_words or result.words,
@@ -188,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         "--size",
         type=int,
         default=7,
-        choices=[7, 8, 10, 12, 15],
+        choices=[7, 8, 10, 12],
         help="Μέγεθος πλέγματος (προεπιλογή: 7 για μεγαλύτερα κελιά στην εκτύπωση)",
     )
     parser.add_argument(
@@ -213,6 +218,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Άνοιγμα preview στον browser μετά τη δημιουργία",
     )
     args = parser.parse_args(argv)
+
+    from crossword.db_ready import ensure_word_database
+
+    ensure_word_database(DATA_DIR)
 
     if args.generate:
         do_generate(
